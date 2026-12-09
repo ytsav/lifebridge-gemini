@@ -440,7 +440,11 @@ async def analyze_stream(req: AnalyzeRequest):
                     timing=item.get("timing"),
                     source_id=str(item.get("source_id") or enabled_sources[0].id),
                     source_quote=str(item.get("source_quote") or item.get("value") or ""),
-                    bbox=item.get("bbox") if isinstance(item.get("bbox"), list) and len(item.get("bbox")) == 4 else None,
+                    bbox=(
+                        [max(0, min(1000, int(round(float(v))))) for v in item["bbox"]]
+                        if isinstance(item.get("bbox"), list) and len(item.get("bbox")) == 4
+                        else None
+                    ),
                     clarity=item.get("clarity") if item.get("clarity") in {"clear", "ambiguous", "missing_critical"} else "clear",
                     ambiguity_reason=item.get("ambiguity_reason"),
                     plain_meaning=(str(item.get("plain_meaning"))[:240] if item.get("plain_meaning") else None),

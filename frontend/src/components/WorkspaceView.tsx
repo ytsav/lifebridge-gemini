@@ -710,7 +710,11 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                     const rat = tItem?.rationale || item.rationale
                     const isHold = item.priority === 'do_not_do'
                     const proofs = getProofsForAction(item.claim_ids)
-                    const firstClaim = item.claim_ids.map((id) => claimsById.get(id)).find(Boolean)
+                    const linkedClaims = item.claim_ids
+                      .map((id) => claimsById.get(id))
+                      .filter((c): c is ExtractedClaim => !!c)
+                    const firstClaim =
+                      linkedClaims.find((c) => c.bbox && c.bbox.length === 4) || linkedClaims[0]
                     const proofOpen = expandedProofId === item.id
 
                     return (
@@ -752,22 +756,28 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                         {proofOpen && (
                           <div className="no-print ml-6 p-3 rounded-lg bg-canvas border border-line space-y-2 text-[11px]">
                             <div className="flex flex-wrap items-center gap-2">
-                              {item.source_ids.slice(0, 1).map((sid) => (
-                                <button
-                                  key={sid}
-                                  onClick={() =>
-                                    onJumpToSource({
-                                      sourceId: sid,
-                                      quote: firstClaim?.source_quote,
-                                      bbox: firstClaim?.bbox,
-                                      claimLabel: firstClaim?.label,
-                                    })
-                                  }
-                                  className="px-2 py-0.5 rounded bg-surface border border-line text-ink font-medium hover:bg-subtle"
-                                >
-                                  Show in {sourceLabel(sid)}
-                                </button>
-                              ))}
+                              {(() => {
+                                const targetClaim =
+                                  linkedClaims.find((c) => c.bbox && c.bbox.length === 4) || firstClaim
+                                const sid = targetClaim?.source_id || item.source_ids[0]
+                                if (!sid) return null
+                                return (
+                                  <button
+                                    key={sid}
+                                    onClick={() =>
+                                      onJumpToSource({
+                                        sourceId: sid,
+                                        quote: targetClaim?.source_quote,
+                                        bbox: targetClaim?.bbox,
+                                        claimLabel: targetClaim?.label,
+                                      })
+                                    }
+                                    className="px-2 py-0.5 rounded bg-surface border border-line text-ink font-medium hover:bg-subtle"
+                                  >
+                                    Show in {sourceLabel(sid)}
+                                  </button>
+                                )
+                              })()}
                               {proofs
                                 .filter((p) => !!safeHttpUrl(p.url))
                                 .filter((p, i, arr) => arr.findIndex((x) => x.url === p.url) === i)
