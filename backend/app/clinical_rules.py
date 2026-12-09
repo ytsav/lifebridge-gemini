@@ -293,23 +293,8 @@ def _extract_matching_sentence(full_text: str, needles: list[str], require_warni
     return None
 
 
-def run_medical_conflict_engine(
-    claims: list[ExtractedClaim],
-    fda_by_ingredient: dict[str, dict[str, Any]],
-) -> list[VerificationAlert]:
-    """Deterministic duplicate, allergy, renal/potassium, and dynamic OpenFDA class-level DDI engine."""
+def _check_duplicate_ingredients(by_ingredient: dict[str, list[ExtractedClaim]]) -> list[VerificationAlert]:
     alerts: list[VerificationAlert] = []
-    med_claims = [c for c in claims if c.category == "medication" and c.verification_status != "held"]
-    allergy_claims = [c for c in claims if c.category == "allergy"]
-    lab_claims = [c for c in claims if c.category == "lab_result"]
-
-    # 1. Duplicate Active Ingredient Detection
-    by_ingredient: dict[str, list[ExtractedClaim]] = {}
-    for mc in med_claims:
-        ing = (mc.normalized_name or "").lower().strip()
-        if ing:
-            by_ingredient.setdefault(ing, []).append(mc)
-
     for ing, group in by_ingredient.items():
         if len(group) >= 2:
             src_ids = sorted({c.source_id for c in group})
@@ -330,8 +315,15 @@ def run_medical_conflict_engine(
                     rule_id="DET_DUPLICATE_ACTIVE_INGREDIENT",
                 )
             )
+    return alerts
 
-    # 2. Cross-Source Allergy Conflict Detection (Class Map + Live OpenFDA Contraindications)
+
+def _check_allergy_conflicts(
+    allergy_claims: list[ExtractedClaim],
+    med_claims: list[ExtractedClaim],
+    fda_by_ingredient: dict[str, dict[str, Any]],
+) -> list[VerificationAlert]:
+    alerts: list[VerificationAlert] = []
     for ac in allergy_claims:
         allergy_text = f"{ac.label} {ac.value} {ac.normalized_name or ''}".lower()
         blocked_salts: set[str] = set()
@@ -354,7 +346,7 @@ def run_medical_conflict_engine(
             fda_allergy_hit = False
             if fda_contra_full and any(k in fda_contra_full for k in ("hypersensitiv", "allerg", "anaphylax", "contraindicat")):
                 for tok in allergen_tokens:
-                    if re.search(rf"\b{re.escape(tok)}\b", fda_contra_full):
+                    if _word_pattern(tok).search(fda_contra_full):
                         fda_allergy_hit = True
                         matched_allergen = tok.title()
                         break
@@ -392,8 +384,15 @@ def run_medical_conflict_engine(
                         action=f"Don't take {mc.label} until a doctor confirms it is safe",
                     )
                 )
+    return alerts
 
-    # 3. Deterministic Lab-vs-Drug Contraindication Rules
+
+def _check_lab_drug_contraindications(
+    lab_claims: list[ExtractedClaim],
+    med_claims: list[ExtractedClaim],
+    fda_by_ingredient: dict[str, dict[str, Any]],
+) -> list[VerificationAlert]:
+    alerts: list[VerificationAlert] = []
     egfr_claim = next(
         (c for c in lab_claims if "egfr" in f"{c.label} {c.normalized_name or ''}".lower() and c.numeric_value is not None),
         None,
@@ -491,8 +490,14 @@ def run_medical_conflict_engine(
                         action=f"Ask the doctor before the next {mc.label} dose",
                     )
                 )
+    return alerts
 
-    # 4. Dynamic Live OpenFDA Pairwise & Pharmacologic Class Interaction Engine
+
+def _check_openfda_interactions(
+    by_ingredient: dict[str, list[ExtractedClaim]],
+    fda_by_ingredient: dict[str, dict[str, Any]],
+) -> list[VerificationAlert]:
+    alerts: list[VerificationAlert] = []
     present_salts = sorted(by_ingredient.keys())
     flagged_pairs: set[tuple[str, str]] = set()
 
@@ -565,7 +570,6 @@ def run_medical_conflict_engine(
                     )
                 )
 
-    # Deterministic Warfarin + NSAID bleeding safety net (covers offline/Indian-only NSAIDs)
     nsaid_salts = ALLERGY_CLASS_MAP["nsaid"]
     if "warfarin" in present_salts:
         for partner in present_salts:
@@ -597,5 +601,27 @@ def run_medical_conflict_engine(
                     )
                 )
                 break
-
     return alerts
+
+
+def run_medical_conflict_engine(
+    claims: list[ExtractedClaim],
+    fda_by_ingredient: dict[str, dict[str, Any]],
+) -> list[VerificationAlert]:
+    """Orchestrate duplicate, allergy, lab-drug contraindication, and dynamic OpenFDA DDI checks."""
+    med_claims = [c for c in claims if c.category == "medication" and c.verification_status != "held"]
+    allergy_claims = [c for c in claims if c.category == "allergy"]
+    lab_claims = [c for c in claims if c.category == "lab_result"]
+
+    by_ingredient: dict[str, list[ExtractedClaim]] = {}
+    for mc in med_claims:
+        ing = (mc.normalized_name or "").lower().strip()
+        if ing:
+            by_ingredient.setdefault(ing, []).append(mc)
+
+    return [
+        *_check_duplicate_ingredients(by_ingredient),
+        *_check_allergy_conflicts(allergy_claims, med_claims, fda_by_ingredient),
+        *_check_lab_drug_contraindications(lab_claims, med_claims, fda_by_ingredient),
+        *_check_openfda_interactions(by_ingredient, fda_by_ingredient),
+    ]
