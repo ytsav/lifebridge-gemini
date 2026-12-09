@@ -1,7 +1,7 @@
 # LifeBridge — From Chaos to Verified Action
 
 > **Live Deployment:** https://lifebridge-gemini.onrender.com *(Docker container, Cloud Run-ready `Dockerfile`)*
-> **Automated Test Suite:** `27/27 passing` (`9/9` clinical, FDA & crisis verifier tests + `18/18` adversarial security fortification tests)
+> **Automated Test Suite:** `31/31 passing` (`9/9` clinical, FDA & crisis verifier tests + `18/18` adversarial security tests + `4/4` efficiency & caching tests)
 
 **LifeBridge** is a Gemini-powered universal bridge that turns messy, unstructured real-world inputs (**handwritten photos, native PDFs, voice recordings, pasted notes/WhatsApp forwards, and live weather/location data**) into **externally verified, plain-language, life-saving actions** — and explicitly refuses to guess when a dose, reading, or fact is illegible or unverified.
 
@@ -108,6 +108,9 @@ python3 backend/tests/test_verifiers.py
 
 # 2. Adversarial security fortification tests (18/18)
 python3 backend/tests/test_security_fortification.py
+
+# 3. Efficiency, LRU TTL cache, deque limiter & GZip tests (4/4)
+python3 backend/tests/test_efficiency.py
 ```
 
 ---

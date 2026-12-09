@@ -276,6 +276,12 @@ export default function App() {
 
   return (
     <div className={`min-h-[100dvh] bg-canvas text-ink ${largeText ? 'large-text' : ''}`}>
+      <a
+        href="#main-content"
+        className="sr-only focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-50 focus:px-3 focus:py-2 focus:rounded-lg focus:bg-ink focus:text-white focus:text-xs"
+      >
+        Skip to main content
+      </a>
       {/* Header matching mockup */}
       <header className="no-print border-b border-line bg-surface sticky top-0 z-30">
         <div className="mx-auto max-w-6xl px-5 h-14 flex items-center justify-between gap-4">
@@ -389,7 +395,7 @@ export default function App() {
           onCityHintChange={setCityHint}
         />
       ) : (
-        <main className="mx-auto max-w-6xl px-5 py-6 grid grid-cols-1 lg:grid-cols-[minmax(0,1.85fr)_minmax(300px,1fr)] gap-6 items-start">
+        <main id="main-content" className="mx-auto max-w-6xl px-5 py-6 grid grid-cols-1 lg:grid-cols-[minmax(0,1.85fr)_minmax(300px,1fr)] gap-6 items-start">
           <WorkspaceView
             sources={sources}
             agentSteps={agentSteps}
@@ -429,10 +435,15 @@ export default function App() {
 
       {/* API Key Modal */}
       {showKeyModal && (
-        <div className="fixed inset-0 z-50 bg-ink/35 flex items-center justify-center p-4">
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="api-key-modal-title"
+          className="fixed inset-0 z-50 bg-ink/35 flex items-center justify-center p-4"
+        >
           <div className="w-full max-w-md rounded-xl bg-surface border border-line p-6 space-y-4 shadow-xl">
             <div className="flex items-center justify-between">
-              <h3 className="font-serif text-lg font-bold">Gemini API key</h3>
+              <h3 id="api-key-modal-title" className="font-serif text-lg font-bold">Gemini API key</h3>
               <button
                 onClick={() => setShowKeyModal(false)}
                 aria-label="Close"

@@ -246,10 +246,10 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
         ...prev,
         { q, answer: res.answer, cited_source_ids: res.cited_source_ids || [] },
       ])
-    } catch (err: any) {
+    } catch (err: unknown) {
       setQaHistory((prev) => [
         ...prev,
-        { q, answer: err.message || 'Could not answer.', cited_source_ids: [] },
+        { q, answer: err instanceof Error ? err.message : 'Could not answer.', cited_source_ids: [] },
       ])
     } finally {
       setQaLoading(false)
@@ -445,6 +445,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
           <div className="no-print rounded-xl border border-line bg-surface px-4 py-3 space-y-2.5">
             <button
               onClick={() => setShowSteps((v) => !v)}
+              aria-expanded={showSteps}
               className="w-full flex items-center justify-between gap-3 text-left"
             >
               <span className="flex items-center gap-2 text-xs text-ink min-w-0">
@@ -730,6 +731,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                           {proofs.length > 0 && (
                             <button
                               onClick={() => setExpandedProofId(proofOpen ? null : item.id)}
+                              aria-expanded={proofOpen}
                               className="no-print shrink-0 text-[11px] font-medium text-muted hover:text-ink underline mt-0.5"
                             >
                               {proofOpen ? 'Hide' : 'Proof'}
@@ -1001,7 +1003,9 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                         analysis.live_environment.news_headlines.length > 0 && (
                           <div className="py-2 space-y-1">
                             <p className="text-xs text-muted">Live news check</p>
-                            {analysis.live_environment.news_headlines.slice(0, 2).map((n: any, idx: number) => {
+                            {(analysis.live_environment.news_headlines as Array<{ title: string; url?: string }>)
+                              .slice(0, 2)
+                              .map((n, idx) => {
                               const href = safeHttpUrl(n.url)
                               if (!href) return null
                               return (
@@ -1106,6 +1110,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
               value={qaInput}
               onChange={(e) => setQaInput(e.target.value)}
               disabled={qaLoading}
+              aria-label="Ask a follow-up question about your verified sources"
               placeholder="Ask about this note only"
               className="flex-1 bg-transparent text-sm text-ink placeholder:text-faint focus:outline-none"
             />

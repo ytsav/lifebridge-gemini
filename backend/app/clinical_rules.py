@@ -1,6 +1,7 @@
 """Deterministic clinical lab thresholds, allergy cross-checking, and dynamic OpenFDA DDI engine."""
 from __future__ import annotations
 
+from functools import lru_cache
 import re
 from typing import Any, Optional
 
@@ -269,11 +270,16 @@ def _class_search_terms(ing: str, fda_entry: dict[str, Any]) -> list[str]:
     return out
 
 
+@lru_cache(maxsize=256)
+def _word_pattern(needle: str) -> re.Pattern[str]:
+    return re.compile(rf"\b{re.escape(needle)}\b", flags=re.IGNORECASE)
+
+
 def _extract_matching_sentence(full_text: str, needles: list[str], require_warning_context: bool = False) -> Optional[str]:
     if not full_text:
         return None
     for needle in needles:
-        for m in re.finditer(rf"\b{re.escape(needle)}\b", full_text, flags=re.IGNORECASE):
+        for m in _word_pattern(needle).finditer(full_text):
             start = max(0, full_text.rfind(".", 0, m.start()) + 1)
             end = full_text.find(".", m.end())
             if end == -1 or end - start > 320:

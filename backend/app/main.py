@@ -15,8 +15,15 @@ import httpx
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
+
+from .exports import (
+    assemble_verified_checklist,
+    build_structured_export as _build_structured_export,
+    parse_extracted_claims,
+)
 
 from .gemini_service import (
     answer_grounded_qa,
@@ -122,6 +129,7 @@ app.add_middleware(
     allow_methods=["GET", "POST", "OPTIONS"],
     allow_headers=["Content-Type", "Accept"],
 )
+app.add_middleware(GZipMiddleware, minimum_size=1000)
 
 _rate_limiter = SlidingWindowRateLimiter(max_clients=2000)
 _rate_buckets = _rate_limiter.minute_buckets
@@ -178,76 +186,6 @@ async def security_and_limits_middleware(request: Request, call_next):
 
 def _sse(event: str, data: dict[str, Any]) -> str:
     return f"event: {event}\ndata: {json.dumps(data)}\n\n"
-
-
-def _build_structured_export(
-    domain: str,
-    claims: list[ExtractedClaim],
-    alerts: list[VerificationAlert],
-    form_fields: list[SystemFormField],
-) -> dict[str, Any]:
-    now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
-    if domain == "medical":
-        return {
-            "resourceType": "Bundle",
-            "type": "collection",
-            "timestamp": now_iso,
-            "meta": {"source": "LifeBridge-Verified-Bridge"},
-            "entry": [
-                {
-                    "resource": {
-                        "resourceType": "MedicationStatement",
-                        "status": "on-hold" if c.verification_status in {"conflict", "held", "needs_confirmation"} else "active",
-                        "medicationCodeableConcept": {
-                            "text": c.label,
-                            "coding": [
-                                {
-                                    "system": "http://www.nlm.nih.gov/research/umls/rxnorm",
-                                    "code": p.code,
-                                    "display": c.normalized_name or c.label,
-                                }
-                                for p in c.external_proofs
-                                if p.authority == "NIH RxNorm" and p.code
-                            ],
-                        },
-                        "dosage": [{"text": c.value}],
-                        "verificationStatus": c.verification_status,
-                        "sourceProvenance": {"sourceId": c.source_id, "quote": c.source_quote},
-                    }
-                }
-                for c in claims
-                if c.category == "medication"
-            ],
-            "detectedIssues": [
-                {
-                    "ruleId": a.rule_id,
-                    "severity": a.severity,
-                    "title": a.title,
-                    "sources": a.source_ids,
-                }
-                for a in alerts
-            ],
-        }
-    return {
-        "schema": "LifeBridge.IncidentHandoff.v1",
-        "generatedAt": now_iso,
-        "fields": {f.key: f.value for f in form_fields},
-        "verifiedClaims": [
-            {
-                "id": c.id,
-                "category": c.category,
-                "label": c.label,
-                "value": c.value,
-                "status": c.verification_status,
-                "sourceId": c.source_id,
-            }
-            for c in claims
-        ],
-        "alerts": [
-            {"ruleId": a.rule_id, "severity": a.severity, "title": a.title}
-            for a in alerts
-        ],
-    }
 
 
 @app.get("/api/health")
@@ -353,42 +291,7 @@ async def analyze_stream(req: AnalyzeRequest):
         detected_location = raw.get("detected_location") or req.city_hint
         vplan = raw.get("verification_plan") if isinstance(raw.get("verification_plan"), dict) else {}
 
-        claims: list[ExtractedClaim] = []
-        for idx, item in enumerate(raw.get("claims") or [], start=1):
-            try:
-                c = ExtractedClaim(
-                    id=item.get("id") or f"C{idx}",
-                    category=item.get("category") or "instruction",
-                    label=str(item.get("label") or "Fact"),
-                    value=str(item.get("value") or ""),
-                    normalized_name=item.get("normalized_name"),
-                    dose_or_metric=item.get("dose_or_metric"),
-                    numeric_value=item.get("numeric_value"),
-                    unit=item.get("unit"),
-                    frequency=item.get("frequency"),
-                    timing=item.get("timing"),
-                    source_id=str(item.get("source_id") or enabled_sources[0].id),
-                    source_quote=str(item.get("source_quote") or item.get("value") or ""),
-                    bbox=(
-                        [max(0, min(1000, int(round(float(v))))) for v in item["bbox"]]
-                        if isinstance(item.get("bbox"), list) and len(item.get("bbox")) == 4
-                        else None
-                    ),
-                    clarity=item.get("clarity") if item.get("clarity") in {"clear", "ambiguous", "missing_critical"} else "clear",
-                    ambiguity_reason=item.get("ambiguity_reason"),
-                    plain_meaning=(str(item.get("plain_meaning"))[:240] if item.get("plain_meaning") else None),
-                    clinical_flag=(
-                        item.get("clinical_flag")
-                        if item.get("clinical_flag") in {"normal", "warning", "critical", "ordered"}
-                        else None
-                    ),
-                    verification_status="needs_confirmation"
-                    if item.get("clarity") in {"ambiguous", "missing_critical"}
-                    else "unverified",
-                )
-                claims.append(c)
-            except Exception:
-                continue
+        claims = parse_extracted_claims(raw.get("claims") or [], enabled_sources)
 
         yield _record_and_emit(
             AgentStep(
@@ -410,283 +313,282 @@ async def analyze_stream(req: AnalyzeRequest):
         ]
 
         client = _get_http_client()
-        if True:
-            # Step 3A: Medical External Verification (Parallel NIH RxNorm + Parallel OpenFDA)
-            med_claims = [c for c in claims if c.category == "medication"]
-            if med_claims:
+        # Step 3A: Medical External Verification (Parallel NIH RxNorm + Parallel OpenFDA)
+        med_claims = [c for c in claims if c.category == "medication"]
+        if med_claims:
+            yield _record_and_emit(
+                AgentStep(
+                    id="step_rxnorm",
+                    tool="nih_rxnorm",
+                    title=f"Checking {len(med_claims)} medicine(s) in NIH RxNorm",
+                    detail="Matching brand names to exact active ingredients in parallel...",
+                    status="running",
+                )
+            )
+            t_rx = time.perf_counter()
+            rx_results = await asyncio.gather(
+                *(verify_drug_rxnorm(client, mc.label, mc.normalized_name) for mc in med_claims)
+            )
+            resolved_count = 0
+            for mc, rx in zip(med_claims, rx_results):
+                if rx.get("found"):
+                    resolved_count += 1
+                    mc.normalized_name = rx["ingredient"]
+                    note = f" ({rx['brand_note']})" if rx.get("brand_note") else ""
+                    mc.external_proofs.append(
+                        ExternalProof(
+                            authority=rx.get("authority") or "NIH Drug Database",
+                            title=f"Active medicine: {rx['display_name']}",
+                            snippet=f"Matched to standard medicine '{rx['display_name']}' ({rx['rxcui']}){note}.",
+                            url=rx["url"],
+                            code=rx["rxcui"],
+                            status="verified",
+                        )
+                    )
+                    if mc.clarity == "clear":
+                        mc.verification_status = "verified"
+                else:
+                    mc.clarity = "ambiguous"
+                    mc.ambiguity_reason = mc.ambiguity_reason or f"'{mc.label}' is not listed in NIH/PubChem medicine databases (could be an Indian local brand, Ayurvedic/herbal item, or typo). Check the salt name printed on the strip or ask your pharmacist."
+                    mc.verification_status = "needs_confirmation"
+
+            checked_authorities.append(f"NIH Drug Database ({resolved_count}/{len(med_claims)} matched)")
+            yield _record_and_emit(
+                AgentStep(
+                    id="step_rxnorm",
+                    tool="nih_rxnorm",
+                    title=f"Checked {resolved_count} of {len(med_claims)} medicines in NIH Drug Database",
+                    detail="Matched each brand name to its real active medicine.",
+                    status="done" if resolved_count == len(med_claims) else "warning",
+                    duration_ms=int((time.perf_counter() - t_rx) * 1000),
+                    proof_url="https://rxnav.nlm.nih.gov/",
+                )
+            )
+
+            # Parallel OpenFDA live lookup per unique verified ingredient
+            unique_ings = sorted({(c.normalized_name or "").lower() for c in med_claims if c.normalized_name})
+            if unique_ings:
                 yield _record_and_emit(
                     AgentStep(
-                        id="step_rxnorm",
-                        tool="nih_rxnorm",
-                        title=f"Checking {len(med_claims)} medicine(s) in NIH RxNorm",
-                        detail="Matching brand names to exact active ingredients in parallel...",
+                        id="step_openfda",
+                        tool="openfda",
+                        title=f"Fetching official FDA drug labels ({len(unique_ings)} active salt(s))",
+                        detail="Checking boxed warnings, interactions & DailyMed links in parallel...",
                         status="running",
                     )
                 )
-                t_rx = time.perf_counter()
-                rx_results = await asyncio.gather(
-                    *(verify_drug_rxnorm(client, mc.label, mc.normalized_name) for mc in med_claims)
+                t_fda = time.perf_counter()
+                fda_results = await asyncio.gather(
+                    *(verify_drug_openfda(client, ing) for ing in unique_ings)
                 )
-                resolved_count = 0
-                for mc, rx in zip(med_claims, rx_results):
-                    if rx.get("found"):
-                        resolved_count += 1
-                        mc.normalized_name = rx["ingredient"]
-                        note = f" ({rx['brand_note']})" if rx.get("brand_note") else ""
-                        mc.external_proofs.append(
-                            ExternalProof(
-                                authority=rx.get("authority") or "NIH Drug Database",
-                                title=f"Active medicine: {rx['display_name']}",
-                                snippet=f"Matched to standard medicine '{rx['display_name']}' ({rx['rxcui']}){note}.",
-                                url=rx["url"],
-                                code=rx["rxcui"],
-                                status="verified",
-                            )
+                fda_hits = 0
+                for ing, fda in zip(unique_ings, fda_results):
+                    fda_by_ingredient[ing] = fda
+                    if fda.get("found"):
+                        fda_hits += 1
+                        snippet = (
+                            fda.get("boxed_warning")
+                            or fda.get("contraindications")
+                            or fda.get("warnings")
+                            or "Official FDA drug label matched."
                         )
-                        if mc.clarity == "clear":
-                            mc.verification_status = "verified"
-                    else:
-                        mc.clarity = "ambiguous"
-                        mc.ambiguity_reason = mc.ambiguity_reason or f"'{mc.label}' is not listed in NIH/PubChem medicine databases (could be an Indian local brand, Ayurvedic/herbal item, or typo). Check the salt name printed on the strip or ask your pharmacist."
-                        mc.verification_status = "needs_confirmation"
-
-                checked_authorities.append(f"NIH Drug Database ({resolved_count}/{len(med_claims)} matched)")
-                yield _record_and_emit(
-                    AgentStep(
-                        id="step_rxnorm",
-                        tool="nih_rxnorm",
-                        title=f"Checked {resolved_count} of {len(med_claims)} medicines in NIH Drug Database",
-                        detail="Matched each brand name to its real active medicine.",
-                        status="done" if resolved_count == len(med_claims) else "warning",
-                        duration_ms=int((time.perf_counter() - t_rx) * 1000),
-                        proof_url="https://rxnav.nlm.nih.gov/",
-                    )
-                )
-
-                # Parallel OpenFDA live lookup per unique verified ingredient
-                unique_ings = sorted({(c.normalized_name or "").lower() for c in med_claims if c.normalized_name})
-                if unique_ings:
-                    yield _record_and_emit(
-                        AgentStep(
-                            id="step_openfda",
-                            tool="openfda",
-                            title=f"Fetching official FDA drug labels ({len(unique_ings)} active salt(s))",
-                            detail="Checking boxed warnings, interactions & DailyMed links in parallel...",
-                            status="running",
-                        )
-                    )
-                    t_fda = time.perf_counter()
-                    fda_results = await asyncio.gather(
-                        *(verify_drug_openfda(client, ing) for ing in unique_ings)
-                    )
-                    fda_hits = 0
-                    for ing, fda in zip(unique_ings, fda_results):
-                        fda_by_ingredient[ing] = fda
-                        if fda.get("found"):
-                            fda_hits += 1
-                            snippet = (
-                                fda.get("boxed_warning")
-                                or fda.get("contraindications")
-                                or fda.get("warnings")
-                                or "Official FDA drug label matched."
-                            )
-                            for mc in med_claims:
-                                if (mc.normalized_name or "").lower() == ing:
-                                    mc.external_proofs.append(
-                                        ExternalProof(
-                                            authority="FDA Medicine Label",
-                                            title=f"Official FDA label — {ing.title()}",
-                                            snippet=snippet,
-                                            url=fda.get("url"),
-                                            code=fda.get("set_id"),
-                                            status="info",
-                                        )
+                        for mc in med_claims:
+                            if (mc.normalized_name or "").lower() == ing:
+                                mc.external_proofs.append(
+                                    ExternalProof(
+                                        authority="FDA Medicine Label",
+                                        title=f"Official FDA label — {ing.title()}",
+                                        snippet=snippet,
+                                        url=fda.get("url"),
+                                        code=fda.get("set_id"),
+                                        status="info",
                                     )
-                    checked_authorities.append(f"Official FDA Labels ({fda_hits}/{len(unique_ings)})")
-                    yield _record_and_emit(
-                        AgentStep(
-                            id="step_openfda",
-                            tool="openfda",
-                            title=f"Checked {fda_hits} of {len(unique_ings)} official FDA medicine labels",
-                            detail="Pulled official safety warnings and direct FDA links.",
-                            status="done",
-                            duration_ms=int((time.perf_counter() - t_fda) * 1000),
-                            proof_url="https://open.fda.gov/apis/drug/label/",
-                        )
-                    )
-
-            # Step 3B: Deterministic Lab Thresholds & Medical Conflict Engine
-            lab_claims = [c for c in claims if c.category == "lab_result"]
-            if lab_claims or med_claims:
-                t_rule = time.perf_counter()
-                lab_alerts = evaluate_lab_claims(claims)
-                med_alerts = run_medical_conflict_engine(claims, fda_by_ingredient)
-                alerts.extend(lab_alerts)
-                alerts.extend(med_alerts)
-                checked_authorities.append("Standard Lab & Safety Ranges")
+                                )
+                checked_authorities.append(f"Official FDA Labels ({fda_hits}/{len(unique_ings)})")
                 yield _record_and_emit(
                     AgentStep(
-                        id="step_med_rules",
-                        tool="deterministic_rules",
-                        title=f"Safety Check: {len(lab_alerts) + len(med_alerts)} issue(s) found",
-                        detail=(
-                            "Checked for duplicate medicines, bleeding combinations, allergies, and out-of-range blood tests."
-                            if (lab_alerts or med_alerts)
-                            else "No duplicate medicines, allergy clashes, or unsafe lab combinations found."
-                        ),
-                        status="warning" if (lab_alerts or med_alerts) else "done",
-                        duration_ms=max(1, int((time.perf_counter() - t_rule) * 1000)),
+                        id="step_openfda",
+                        tool="openfda",
+                        title=f"Checked {fda_hits} of {len(unique_ings)} official FDA medicine labels",
+                        detail="Pulled official safety warnings and direct FDA links.",
+                        status="done",
+                        duration_ms=int((time.perf_counter() - t_fda) * 1000),
+                        proof_url="https://open.fda.gov/apis/drug/label/",
                     )
                 )
 
-            # Step 3C: Clean Intent-Driven Tool Dispatch (zero ad-hoc patches!)
-            # - document_review -> NEVER fetch map/weather/nearby hospitals (user already has a clinic/hospital document!)
-            # - active_emergency -> Map + Nearest ER/Fire/Blood Bank ONLY (no weather unless explicitly attached)
-            # - environmental_check -> Live Weather/AQI + Map + Traffic + News + USGS Seismic
-            has_live_source = any(s.kind == "live_data" for s in enabled_sources)
-            include_weather = (case_mode == "environmental_check") or has_live_source
-            needs_live_env = (case_mode in {"active_emergency", "environmental_check"}) or has_live_source
-            requested_facility = str(vplan.get("facility_type") or "hospital").strip() or "hospital"
-            if needs_live_env and (detected_location or (req.lat is not None and req.lon is not None)):
+        # Step 3B: Deterministic Lab Thresholds & Medical Conflict Engine
+        lab_claims = [c for c in claims if c.category == "lab_result"]
+        if lab_claims or med_claims:
+            t_rule = time.perf_counter()
+            lab_alerts = evaluate_lab_claims(claims)
+            med_alerts = run_medical_conflict_engine(claims, fda_by_ingredient)
+            alerts.extend(lab_alerts)
+            alerts.extend(med_alerts)
+            checked_authorities.append("Standard Lab & Safety Ranges")
+            yield _record_and_emit(
+                AgentStep(
+                    id="step_med_rules",
+                    tool="deterministic_rules",
+                    title=f"Safety Check: {len(lab_alerts) + len(med_alerts)} issue(s) found",
+                    detail=(
+                        "Checked for duplicate medicines, bleeding combinations, allergies, and out-of-range blood tests."
+                        if (lab_alerts or med_alerts)
+                        else "No duplicate medicines, allergy clashes, or unsafe lab combinations found."
+                    ),
+                    status="warning" if (lab_alerts or med_alerts) else "done",
+                    duration_ms=max(1, int((time.perf_counter() - t_rule) * 1000)),
+                )
+            )
+
+        # Step 3C: Clean Intent-Driven Tool Dispatch (zero ad-hoc patches!)
+        # - document_review -> NEVER fetch map/weather/nearby hospitals (user already has a clinic/hospital document!)
+        # - active_emergency -> Map + Nearest ER/Fire/Blood Bank ONLY (no weather unless explicitly attached)
+        # - environmental_check -> Live Weather/AQI + Map + Traffic + News + USGS Seismic
+        has_live_source = any(s.kind == "live_data" for s in enabled_sources)
+        include_weather = (case_mode == "environmental_check") or has_live_source
+        needs_live_env = (case_mode in {"active_emergency", "environmental_check"}) or has_live_source
+        requested_facility = str(vplan.get("facility_type") or "hospital").strip() or "hospital"
+        if needs_live_env and (detected_location or (req.lat is not None and req.lon is not None)):
+            yield _record_and_emit(
+                AgentStep(
+                    id="step_live_env",
+                    tool="open_meteo_osm",
+                    title=f"Finding nearest {requested_facility}{' & live weather' if include_weather else ''} ({detected_location or 'GPS'})",
+                    detail="Querying OpenStreetMap for nearest verified help..." if not include_weather else "Verifying live weather/AQI and nearest real facilities...",
+                    status="running",
+                )
+            )
+            t_env = time.perf_counter()
+            live_env = await fetch_live_environment(
+                client,
+                city=detected_location,
+                lat=req.lat,
+                lon=req.lon,
+                facility_type=requested_facility,
+                include_weather=include_weather,
+                urgent_emergency=(raw.get("urgency") == "urgent"),
+            )
+            if live_env.get("found"):
+                nearby_facilities = [NearbyFacility(**f) for f in live_env.get("facilities", [])]
+                if include_weather:
+                    checked_authorities.append("Open-Meteo Live Weather & OSM")
+                else:
+                    checked_authorities.append("OpenStreetMap")
+                w = live_env.get("weather") or {}
+                aq = live_env.get("aqi") or {}
+                env_detail = (
+                    f"Temp {w.get('temperature_c')}°C, Rain {w.get('rain_mm')} mm, US AQI {aq.get('us_aqi')} — real OSM coordinates verified."
+                    if include_weather and w.get("temperature_c") is not None
+                    else f"Found {len(nearby_facilities)} verified nearby {requested_facility}(s) within 18 km via OpenStreetMap."
+                )
                 yield _record_and_emit(
                     AgentStep(
                         id="step_live_env",
                         tool="open_meteo_osm",
-                        title=f"Finding nearest {requested_facility}{' & live weather' if include_weather else ''} ({detected_location or 'GPS'})",
-                        detail="Querying OpenStreetMap for nearest verified help..." if not include_weather else "Verifying live weather/AQI and nearest real facilities...",
-                        status="running",
+                        title=(
+                            f"Live weather & facilities verified ({len(nearby_facilities)} found)"
+                            if include_weather
+                            else f"Verified {len(nearby_facilities)} nearby {requested_facility}(s) on map"
+                        ),
+                        detail=env_detail,
+                        status="done",
+                        duration_ms=int((time.perf_counter() - t_env) * 1000),
+                        proof_url=live_env.get("osm_url"),
                     )
                 )
-                t_env = time.perf_counter()
-                live_env = await fetch_live_environment(
-                    client,
-                    city=detected_location,
-                    lat=req.lat,
-                    lon=req.lon,
-                    facility_type=requested_facility,
-                    include_weather=include_weather,
-                    urgent_emergency=(raw.get("urgency") == "urgent"),
-                )
-                if live_env.get("found"):
-                    nearby_facilities = [NearbyFacility(**f) for f in live_env.get("facilities", [])]
-                    if include_weather:
-                        checked_authorities.append("Open-Meteo Live Weather & OSM")
-                    else:
-                        checked_authorities.append("OpenStreetMap")
-                    w = live_env.get("weather") or {}
-                    aq = live_env.get("aqi") or {}
-                    env_detail = (
-                        f"Temp {w.get('temperature_c')}°C, Rain {w.get('rain_mm')} mm, US AQI {aq.get('us_aqi')} — real OSM coordinates verified."
-                        if include_weather and w.get("temperature_c") is not None
-                        else f"Found {len(nearby_facilities)} verified nearby {requested_facility}(s) within 18 km via OpenStreetMap."
-                    )
-                    yield _record_and_emit(
-                        AgentStep(
-                            id="step_live_env",
-                            tool="open_meteo_osm",
-                            title=(
-                                f"Live weather & facilities verified ({len(nearby_facilities)} found)"
-                                if include_weather
-                                else f"Verified {len(nearby_facilities)} nearby {requested_facility}(s) on map"
-                            ),
-                            detail=env_detail,
-                            status="done",
-                            duration_ms=int((time.perf_counter() - t_env) * 1000),
-                            proof_url=live_env.get("osm_url"),
-                        )
-                    )
-                else:
-                    yield _record_and_emit(
-                        AgentStep(
-                            id="step_live_env",
-                            tool="open_meteo_osm",
-                            title="Location could not be geocoded in OpenStreetMap",
-                            detail="Provide a more specific city or area name to fetch live weather and nearby facilities.",
-                            status="warning",
-                            duration_ms=int((time.perf_counter() - t_env) * 1000),
-                        )
-                    )
-
-            # Step 3D: Crisis Deduplication, Live News & USGS Seismic Corroboration
-            if domain == "crisis" or any(c.category in {"hazard", "contact", "weather_claim"} for c in claims):
-                t_cr = time.perf_counter()
-                crisis_alerts = run_crisis_verification_engine(claims, live_env)
-                alerts.extend(crisis_alerts)
-
-                # Live News RSS corroboration using Gemini's planned query (or fallback)
-                planned_news_q = str(vplan.get("news_query") or "").strip()
-                news_query = planned_news_q or " ".join(
-                    part
-                    for part in [
-                        detected_location.split(",")[0] if detected_location else "",
-                        next((c.label for c in claims if c.category in {"hazard", "weather_claim"}), "weather alert"),
-                    ]
-                    if part
-                ).strip()
-                # Run Live News RSS + USGS Seismic concurrently via asyncio.gather
-                all_txt = " ".join(f"{c.label} {c.value} {c.source_quote}" for c in claims).lower()
-                wants_seismic = bool(vplan.get("check_seismic")) or any(
-                    k in all_txt for k in ("quake", "earthquake", "tremor", "seismic")
-                )
-                has_coords = bool(live_env and live_env.get("lat") is not None and live_env.get("lon") is not None)
-
-                news_coro = fetch_live_news_headlines(
-                    client,
-                    news_query,
-                    limit=3,
-                    country_code=(live_env or {}).get("country_code"),
-                )
-                if has_coords and wants_seismic:
-                    headlines, quakes = await asyncio.gather(
-                        news_coro,
-                        check_live_earthquakes(client, float(live_env["lat"]), float(live_env["lon"])),
-                    )
-                else:
-                    headlines = await news_coro
-                    quakes = None
-
-                if headlines and live_env is not None:
-                    live_env["news_headlines"] = headlines
-                    checked_authorities.append(f"Live News ({len(headlines)} headlines)")
-                elif headlines:
-                    live_env = {"found": False, "news_headlines": headlines}
-                    checked_authorities.append(f"Live News ({len(headlines)} headlines)")
-
-                if quakes is not None and live_env is not None:
-                    live_env["usgs_earthquakes"] = quakes
-                    checked_authorities.append("USGS Seismic Sensors")
-                    if not quakes:
-                        alerts.append(
-                            VerificationAlert(
-                                id="ALERT_USGS_NO_QUAKE",
-                                severity="warning",
-                                title="USGS Seismic Check: No recent earthquake recorded nearby",
-                                explanation="Live USGS global seismic sensors show no M2.5+ earthquake within 350 km. Verify the timestamp before forwarding.",
-                                claim_ids=[],
-                                source_ids=[],
-                                proofs=[
-                                    ExternalProof(
-                                        authority="USGS Seismic Sensors",
-                                        title="Live 350 km Radius Check",
-                                        snippet="0 earthquakes >= M2.5 detected near this location.",
-                                        url="https://earthquake.usgs.gov/earthquakes/map/",
-                                        status="warning",
-                                    )
-                                ],
-                                rule_id="DET_USGS_SEISMIC_CROSSCHECK",
-                            )
-                        )
-
+            else:
                 yield _record_and_emit(
                     AgentStep(
-                        id="step_crisis_rules",
-                        tool="crisis_verifier",
-                        title=f"Crisis, News & Sensor Check: {len(crisis_alerts)} issue(s), {len(headlines)} live news headline(s)",
-                        detail="Checked duplicate phone numbers, live weather telemetry, and live news headlines.",
-                        status="warning" if crisis_alerts else "done",
-                        duration_ms=max(1, int((time.perf_counter() - t_cr) * 1000)),
+                        id="step_live_env",
+                        tool="open_meteo_osm",
+                        title="Location could not be geocoded in OpenStreetMap",
+                        detail="Provide a more specific city or area name to fetch live weather and nearby facilities.",
+                        status="warning",
+                        duration_ms=int((time.perf_counter() - t_env) * 1000),
                     )
                 )
+
+        # Step 3D: Crisis Deduplication, Live News & USGS Seismic Corroboration
+        if domain == "crisis" or any(c.category in {"hazard", "contact", "weather_claim"} for c in claims):
+            t_cr = time.perf_counter()
+            crisis_alerts = run_crisis_verification_engine(claims, live_env)
+            alerts.extend(crisis_alerts)
+
+            # Live News RSS corroboration using Gemini's planned query (or fallback)
+            planned_news_q = str(vplan.get("news_query") or "").strip()
+            news_query = planned_news_q or " ".join(
+                part
+                for part in [
+                    detected_location.split(",")[0] if detected_location else "",
+                    next((c.label for c in claims if c.category in {"hazard", "weather_claim"}), "weather alert"),
+                ]
+                if part
+            ).strip()
+            # Run Live News RSS + USGS Seismic concurrently via asyncio.gather
+            all_txt = " ".join(f"{c.label} {c.value} {c.source_quote}" for c in claims).lower()
+            wants_seismic = bool(vplan.get("check_seismic")) or any(
+                k in all_txt for k in ("quake", "earthquake", "tremor", "seismic")
+            )
+            has_coords = bool(live_env and live_env.get("lat") is not None and live_env.get("lon") is not None)
+
+            news_coro = fetch_live_news_headlines(
+                client,
+                news_query,
+                limit=3,
+                country_code=(live_env or {}).get("country_code"),
+            )
+            if has_coords and wants_seismic:
+                headlines, quakes = await asyncio.gather(
+                    news_coro,
+                    check_live_earthquakes(client, float(live_env["lat"]), float(live_env["lon"])),
+                )
+            else:
+                headlines = await news_coro
+                quakes = None
+
+            if headlines and live_env is not None:
+                live_env["news_headlines"] = headlines
+                checked_authorities.append(f"Live News ({len(headlines)} headlines)")
+            elif headlines:
+                live_env = {"found": False, "news_headlines": headlines}
+                checked_authorities.append(f"Live News ({len(headlines)} headlines)")
+
+            if quakes is not None and live_env is not None:
+                live_env["usgs_earthquakes"] = quakes
+                checked_authorities.append("USGS Seismic Sensors")
+                if not quakes:
+                    alerts.append(
+                        VerificationAlert(
+                            id="ALERT_USGS_NO_QUAKE",
+                            severity="warning",
+                            title="USGS Seismic Check: No recent earthquake recorded nearby",
+                            explanation="Live USGS global seismic sensors show no M2.5+ earthquake within 350 km. Verify the timestamp before forwarding.",
+                            claim_ids=[],
+                            source_ids=[],
+                            proofs=[
+                                ExternalProof(
+                                    authority="USGS Seismic Sensors",
+                                    title="Live 350 km Radius Check",
+                                    snippet="0 earthquakes >= M2.5 detected near this location.",
+                                    url="https://earthquake.usgs.gov/earthquakes/map/",
+                                    status="warning",
+                                )
+                            ],
+                            rule_id="DET_USGS_SEISMIC_CROSSCHECK",
+                        )
+                    )
+
+            yield _record_and_emit(
+                AgentStep(
+                    id="step_crisis_rules",
+                    tool="crisis_verifier",
+                    title=f"Crisis, News & Sensor Check: {len(crisis_alerts)} issue(s), {len(headlines)} live news headline(s)",
+                    detail="Checked duplicate phone numbers, live weather telemetry, and live news headlines.",
+                    status="warning" if crisis_alerts else "done",
+                    duration_ms=max(1, int((time.perf_counter() - t_cr) * 1000)),
+                )
+            )
 
         # Mark clear non-conflicting claims as verified (source-grounded)
         for c in claims:
@@ -709,43 +611,7 @@ async def analyze_stream(req: AnalyzeRequest):
             if b.get("text")
         ]
 
-        checklist: list[ActionItem] = []
-        covered_claim_ids: set[str] = set()
-        for idx, al in enumerate(alerts, start=1):
-            if al.severity == "critical":
-                is_stop = any(k in al.rule_id for k in ("ALLERGY", "DUP", "RENAL", "DDI"))
-                covered_claim_ids.update(al.claim_ids)
-                checklist.append(
-                    ActionItem(
-                        id=f"GUARD_{idx}",
-                        priority="do_not_do" if is_stop else "immediate",
-                        text=al.action or al.title,
-                        rationale=al.explanation,
-                        source_ids=al.source_ids,
-                        claim_ids=al.claim_ids,
-                    )
-                )
-
-        for i, act in enumerate(raw.get("checklist") or [], start=1):
-            if not act.get("text"):
-                continue
-            cids = act.get("claim_ids") or []
-            # Skip Gemini checklist duplicates that repeat an already-added critical drug guardrail
-            if cids and set(cids).issubset(covered_claim_ids) and act.get("priority") == "do_not_do":
-                continue
-            blocked_by = next((cid for cid in cids if cid in pending_ids), None)
-            checklist.append(
-                ActionItem(
-                    id=act.get("id") or f"ACT{i}",
-                    priority=act.get("priority") if act.get("priority") in {"immediate", "next", "do_not_do"} else "next",
-                    text=str(act.get("text")),
-                    rationale=str(act.get("rationale") or ""),
-                    source_ids=act.get("source_ids") or [],
-                    claim_ids=cids,
-                    timing=act.get("timing"),
-                    blocked_by_claim_id=blocked_by,
-                )
-            )
+        checklist = assemble_verified_checklist(raw.get("checklist") or [], alerts, pending_ids)
 
         form_fields = [
             SystemFormField(
@@ -889,8 +755,8 @@ async def analyze_stream(req: AnalyzeRequest):
                 for c in claims:
                     if c.id in l_map and l_map[c.id] and c.external_proofs:
                         c.external_proofs[0].snippet = str(l_map[c.id])
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("Native-script localization skipped: %s", exc)
 
         result = AnalysisResult(
             domain=domain,  # type: ignore[arg-type]

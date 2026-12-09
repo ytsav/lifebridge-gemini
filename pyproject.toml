@@ -1,0 +1,17 @@
+[project]
+name = "lifebridge"
+version = "1.0.0"
+description = "Verifiable Gemini multimodal safety bridge for medical and crisis triage"
+requires-python = ">=3.11"
+
+[tool.pytest.ini_options]
+testpaths = ["backend/tests"]
+python_files = ["test_*.py"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "B"]
+ignore = ["E501"]

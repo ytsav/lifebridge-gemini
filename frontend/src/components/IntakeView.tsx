@@ -149,9 +149,9 @@ export const IntakeView: React.FC<IntakeViewProps> = ({
       onCityHintChange(liveCity.trim())
       const w = env.weather || {}
       const aq = env.aqi || {}
-      const facLines = (env.facilities || [])
+      const facLines = ((env.facilities || []) as Array<{ name: string; kind: string; distance_km?: number }>)
         .slice(0, 4)
-        .map((f: any) => `- ${f.name} (${f.kind}, ${f.distance_km} km)`)
+        .map((f) => `- ${f.name} (${f.kind}, ${f.distance_km} km)`)
         .join('\n')
       onAddSource({
         title: `Live weather · ${liveCity.trim().split(',')[0]}`,
@@ -166,8 +166,8 @@ export const IntakeView: React.FC<IntakeViewProps> = ({
         enabled: true,
       })
       setShowLiveInput(false)
-    } catch (e: any) {
-      setLiveErr(e.message || 'Could not look up that city')
+    } catch (e: unknown) {
+      setLiveErr(e instanceof Error ? e.message : 'Could not look up that city')
     } finally {
       setLoadingLive(false)
     }
@@ -176,7 +176,7 @@ export const IntakeView: React.FC<IntakeViewProps> = ({
   const canRun = sources.length > 0 || draftText.trim().length > 0
 
   return (
-    <main className="mx-auto w-full max-w-2xl px-5 pt-[clamp(2.5rem,9vh,6rem)] pb-20">
+    <main id="main-content" className="mx-auto w-full max-w-2xl px-5 pt-[clamp(2.5rem,9vh,6rem)] pb-20">
       <div className="space-y-3 mb-8">
         <h1 className="font-serif fluid-display text-ink font-medium">
           Turn messy records into verified actions.
