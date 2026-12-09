@@ -325,36 +325,43 @@ async def _generate_json_with_fallback(
 
     try:
         last_exc: Exception | None = None
-        for model_name in _get_models():
-            try:
-                print(f"[LifeBridge] Calling Gemini model: {model_name}", flush=True)
-                res = await asyncio.wait_for(
-                    asyncio.to_thread(
-                        client.models.generate_content,
-                        model=model_name,
-                        contents=contents,
-                        config=config,
-                    ),
-                    timeout=32.0,
-                )
-                parsed = _parse_json_response(res.text or empty_fallback)
-                print(f"[LifeBridge] Model {model_name} succeeded.", flush=True)
-                return parsed
-            except json.JSONDecodeError as exc:
-                last_exc = exc
-                print(f"[LifeBridge] Model {model_name} returned malformed JSON ({exc}); failing over...", flush=True)
-                continue
-            except Exception as exc:
-                last_exc = exc
-                msg = str(exc)
-                print(f"[LifeBridge] Model {model_name} failed: {msg[:180]}", flush=True)
-                retryable = any(
-                    code in msg.lower()
-                    for code in ("503", "504", "500", "unavailable", "deadline_exceeded", "internal", "429", "404", "not_found", "timed out", "timeout")
-                ) or isinstance(exc, asyncio.TimeoutError)
-                if retryable:
+        models = _get_models()
+        # 2 passes with short backoff so brief Google 503 demand spikes recover automatically
+        for attempt_round in range(2):
+            if attempt_round > 0:
+                await asyncio.sleep(2.5)
+            for model_name in models:
+                try:
+                    print(f"[LifeBridge] Calling Gemini model: {model_name} (round {attempt_round + 1})", flush=True)
+                    res = await asyncio.wait_for(
+                        asyncio.to_thread(
+                            client.models.generate_content,
+                            model=model_name,
+                            contents=contents,
+                            config=config,
+                        ),
+                        timeout=32.0,
+                    )
+                    parsed = _parse_json_response(res.text or empty_fallback)
+                    print(f"[LifeBridge] Model {model_name} succeeded.", flush=True)
+                    return parsed
+                except json.JSONDecodeError as exc:
+                    last_exc = exc
+                    print(f"[LifeBridge] Model {model_name} returned malformed JSON ({exc}); failing over...", flush=True)
                     continue
-                raise
+                except Exception as exc:
+                    last_exc = exc
+                    msg = str(exc)
+                    print(f"[LifeBridge] Model {model_name} failed: {msg[:180]}", flush=True)
+                    retryable = any(
+                        code in msg.lower()
+                        for code in ("503", "504", "500", "unavailable", "deadline_exceeded", "internal", "429", "404", "not_found", "timed out", "timeout")
+                    ) or isinstance(exc, asyncio.TimeoutError)
+                    if retryable:
+                        continue
+                    raise
+        if last_exc and any(k in str(last_exc).lower() for k in ("503", "unavailable", "429")):
+            raise RuntimeError("Gemini is experiencing a brief demand spike (503). Please click Verify again in a few seconds.") from last_exc
         raise last_exc or RuntimeError("Gemini is temporarily busy. Please try again in a few seconds.")
     finally:
         _GEMINI_SEMAPHORE.release()
