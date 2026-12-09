@@ -198,17 +198,31 @@ export const SourceRail: React.FC<SourceRailProps> = ({
                   alt={activeSource.title}
                   className="w-full h-auto block"
                 />
-                {bbox && (
-                  <div
-                    style={{
-                      top: `${bbox[0] / 10}%`,
-                      left: `${bbox[1] / 10}%`,
-                      height: `${Math.max(4, (bbox[2] - bbox[0]) / 10)}%`,
-                      width: `${Math.max(8, (bbox[3] - bbox[1]) / 10)}%`,
-                    }}
-                    className="absolute border-2 border-[#D97706] bg-[#FDE047]/25 rounded-sm pointer-events-none"
-                  />
-                )}
+                {bbox && (() => {
+                  const padY = 14
+                  const padX = 12
+                  const y1 = Math.max(0, bbox[0] - padY)
+                  const x1 = Math.max(0, bbox[1] - padX)
+                  const y2 = Math.min(1000, bbox[2] + padY)
+                  const x2 = Math.min(1000, bbox[3] + padX)
+                  return (
+                    <div
+                      style={{
+                        top: `${y1 / 10}%`,
+                        left: `${x1 / 10}%`,
+                        height: `${Math.max(5.5, (y2 - y1) / 10)}%`,
+                        width: `${Math.max(10, (x2 - x1) / 10)}%`,
+                      }}
+                      className="absolute border-2 border-[#D97706] bg-[#FDE047]/20 rounded pointer-events-none transition-all duration-200"
+                    >
+                      {highlight?.claimLabel && (
+                        <span className="absolute -top-5 left-0 bg-[#1A1917] text-[#FDE68A] text-[10px] font-medium px-1.5 py-0.5 rounded whitespace-nowrap shadow">
+                          {highlight.claimLabel}
+                        </span>
+                      )}
+                    </div>
+                  )
+                })()}
               </div>
             ) : activeSource.kind === 'audio' && activeSource.data_base64 ? (
               <audio controls src={activeSource.data_base64} className="w-full h-9" />
