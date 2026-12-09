@@ -1,6 +1,6 @@
 # LifeBridge — From Chaos to Verified Action
 
-> **Live Google Cloud Run Deployment:** *(Will be updated immediately after Cloud Run deployment)*
+> **Live Deployment:** https://lifebridge-gemini.onrender.com *(Docker container, Cloud Run-ready `Dockerfile`)*
 > **Automated Test Suite:** `27/27 passing` (`9/9` clinical, FDA & crisis verifier tests + `18/18` adversarial security fortification tests)
 
 **LifeBridge** is a Gemini-powered universal bridge that turns messy, unstructured real-world inputs (**handwritten photos, native PDFs, voice recordings, pasted notes/WhatsApp forwards, and live weather/location data**) into **externally verified, plain-language, life-saving actions** — and explicitly refuses to guess when a dose, reading, or fact is illegible or unverified.
