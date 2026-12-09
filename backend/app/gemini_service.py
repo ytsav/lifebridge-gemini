@@ -241,7 +241,7 @@ def _verify_magic_bytes(raw: bytes, mime: str) -> None:
         raw.startswith(b"ID3") or (raw[0] == 0xFF and (raw[1] & 0xE0) == 0xE0)
     ):
         raise ValueError("File content does not match declared audio/mpeg format.")
-    elif mime == "audio/mp4" and not (len(raw) >= 8 and raw[4:8] == b"ftyp"):
+    elif mime in {"audio/mp4", "audio/x-m4a", "audio/m4a"} and not (len(raw) >= 8 and raw[4:8] == b"ftyp"):
         raise ValueError("File content does not match declared audio/mp4 format.")
 
 
@@ -255,6 +255,8 @@ ALLOWED_BINARY_MIMES = {
     "audio/mp3",
     "audio/wav",
     "audio/mp4",
+    "audio/x-m4a",
+    "audio/m4a",
     "audio/ogg",
     "application/pdf",
 }
@@ -277,10 +279,11 @@ def _build_source_parts(sources: list[SourceItem]) -> list[Any]:
             if len(raw_bytes) > MAX_FILE_BYTES:
                 raise ValueError(f"File '{safe_title}' exceeds the 8 MB per-file safety limit.")
             _verify_magic_bytes(raw_bytes, mime)
+            gemini_mime = "audio/mp4" if mime in {"audio/x-m4a", "audio/m4a"} else mime
             parts.append(
                 types.Part.from_bytes(
                     data=raw_bytes,
-                    mime_type=mime,
+                    mime_type=gemini_mime,
                 )
             )
         parts.append("\n</untrusted_user_source>\n")

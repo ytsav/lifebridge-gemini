@@ -106,20 +106,27 @@ export const IntakeView: React.FC<IntakeViewProps> = ({
     }
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true })
-      const recorder = new MediaRecorder(stream)
+      const preferredMime = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/ogg'].find(
+        (m) => typeof MediaRecorder.isTypeSupported === 'function' && MediaRecorder.isTypeSupported(m)
+      )
+      const recorder = preferredMime
+        ? new MediaRecorder(stream, { mimeType: preferredMime })
+        : new MediaRecorder(stream)
       audioChunksRef.current = []
       recorder.ondataavailable = (ev) => {
         if (ev.data.size > 0) audioChunksRef.current.push(ev.data)
       }
       recorder.onstop = () => {
-        const blob = new Blob(audioChunksRef.current, { type: recorder.mimeType || 'audio/webm' })
+        const cleanMime = (recorder.mimeType || preferredMime || 'audio/webm').split(';')[0]
+        const blob = new Blob(audioChunksRef.current, { type: cleanMime })
         stream.getTracks().forEach((t) => t.stop())
+        if (blob.size === 0) return
         const reader = new FileReader()
         reader.onload = () =>
           onAddSource({
             title: `Voice note (${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })})`,
             kind: 'audio',
-            mime_type: blob.type || 'audio/webm',
+            mime_type: cleanMime,
             data_base64: String(reader.result || ''),
             enabled: true,
           })
@@ -271,7 +278,7 @@ export const IntakeView: React.FC<IntakeViewProps> = ({
               ref={fileInputRef}
               type="file"
               multiple
-              accept="image/png,image/jpeg,image/webp,image/gif,audio/webm,audio/mpeg,audio/wav,audio/mp4,audio/ogg,application/pdf,.txt,.csv,.json"
+              accept="image/png,image/jpeg,image/webp,image/gif,audio/webm,audio/mpeg,audio/wav,audio/mp4,audio/x-m4a,audio/ogg,.m4a,application/pdf,.txt,.csv,.json"
               onChange={(e) => {
                 ingestFiles(e.target.files)
                 e.target.value = ''
