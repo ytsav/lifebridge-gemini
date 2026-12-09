@@ -1,16 +1,13 @@
+"""LifeBridge FastAPI application, SSE verification orchestrator, and static SPA server."""
 from __future__ import annotations
 
 import asyncio
-from collections import defaultdict
+from contextlib import asynccontextmanager
 import datetime
-import hashlib
-import hmac
 import json
+import logging
 import os
-import re
-import secrets
 import time
-import urllib.parse
 from pathlib import Path
 from typing import Any, AsyncGenerator
 
@@ -46,6 +43,19 @@ from .models import (
     VerificationAlert,
 )
 from .samples import build_sample_payload, get_sample_list
+from .security import (
+    AI_RATE_PREFIXES,
+    CSP_HEADER,
+    MAX_REQUEST_BYTES,
+    RATE_LIMITED_PREFIXES,
+    SlidingWindowRateLimiter,
+    ics_safe as _ics_safe,
+    is_origin_allowed,
+    resolve_client_ip,
+    sanitize_error as _sanitize_error,
+    sign_analysis as _sign_analysis,
+    verify_analysis_sig as _verify_analysis_sig,
+)
 from .verifiers import (
     check_live_earthquakes,
     evaluate_lab_claims,
@@ -61,10 +71,38 @@ from .verifiers import (
 ROOT_DIR = Path(__file__).resolve().parents[2]
 load_dotenv(ROOT_DIR / ".env")
 
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+logger = logging.getLogger("lifebridge.api")
+
+_http_client: httpx.AsyncClient | None = None
+
+
+def _get_http_client() -> httpx.AsyncClient:
+    """Return shared pooled AsyncClient (reuses keep-alive TLS connections across verifiers)."""
+    global _http_client
+    if _http_client is None or _http_client.is_closed:
+        _http_client = httpx.AsyncClient(
+            limits=httpx.Limits(max_connections=40, max_keepalive_connections=20),
+            timeout=httpx.Timeout(10.0, connect=5.0),
+        )
+    return _http_client
+
+
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    _get_http_client()
+    yield
+    global _http_client
+    if _http_client is not None and not _http_client.is_closed:
+        await _http_client.aclose()
+        _http_client = None
+
+
 _enable_docs = os.getenv("ENABLE_DOCS", "").lower() == "true"
 app = FastAPI(
     title="LifeBridge — Verifiable Agentic Studio",
     version="1.0.0",
+    lifespan=_lifespan,
     docs_url="/docs" if _enable_docs else None,
     redoc_url="/redoc" if _enable_docs else None,
     openapi_url="/openapi.json" if _enable_docs else None,
@@ -85,87 +123,9 @@ app.add_middleware(
     allow_headers=["Content-Type", "Accept"],
 )
 
-MAX_REQUEST_BYTES = 15 * 1024 * 1024  # 15 MB upload guard
-RATE_LIMIT_WINDOW_S = 60
-RATE_LIMIT_MAX_REQ = 15        # Burst limit per minute on Gemini AI endpoints
-RATE_LIMIT_HOURLY_MAX = 80     # Hourly quota guard per IP on Gemini AI endpoints
-LIVE_CONTEXT_MAX_REQ = 30      # Burst limit per minute on /api/live-context
-_AI_RATE_PREFIXES = ("/api/analyze", "/api/qa", "/api/translate")
-_RATE_LIMITED_PREFIXES = (*_AI_RATE_PREFIXES, "/api/live-context")
-_rate_buckets: dict[str, list[float]] = defaultdict(list)
-_hourly_buckets: dict[str, list[float]] = defaultdict(list)
-
-# Deterministic cross-instance HMAC secret (identical across auto-scaled Cloud Run containers)
-_FALLBACK_RANDOM_SECRET = secrets.token_bytes(32)
-
-
-def _ledger_hmac_key() -> bytes:
-    explicit = os.getenv("SESSION_HMAC_SECRET", "").strip()
-    if explicit:
-        return hashlib.sha256(explicit.encode("utf-8")).digest()
-    api_key = os.getenv("GEMINI_API_KEY", "").strip()
-    if api_key and api_key != "your_gemini_api_key_here":
-        return hashlib.sha256(f"{api_key}:lifebridge-ledger-v1".encode("utf-8")).digest()
-    return _FALLBACK_RANDOM_SECRET
-
-
-def _sign_analysis(analysis: AnalysisResult) -> str:
-    """Compute a stateless HMAC-SHA256 integrity token over verified domain, claims, and alerts."""
-    payload = json.dumps(
-        {
-            "domain": analysis.domain,
-            "claims": [c.model_dump(exclude={"bbox"}) for c in analysis.claims],
-            "alerts": [a.model_dump() for a in analysis.alerts],
-        },
-        sort_keys=True,
-        separators=(",", ":"),
-    ).encode("utf-8")
-    return hmac.new(_ledger_hmac_key(), payload, hashlib.sha256).hexdigest()
-
-
-def _verify_analysis_sig(analysis: AnalysisResult) -> bool:
-    """Constant-time verification that client/DevTools did not forge or tamper with the verified ledger."""
-    if not analysis.integrity_token:
-        return False
-    expected = _sign_analysis(analysis)
-    return hmac.compare_digest(analysis.integrity_token, expected)
-
-CSP_HEADER = (
-    "default-src 'self'; "
-    "script-src 'self'; "
-    "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
-    "font-src 'self' https://fonts.gstatic.com data:; "
-    "img-src 'self' data: blob: https://*.tile.openstreetmap.org; "
-    "media-src 'self' data: blob:; "
-    "connect-src 'self'; "
-    "frame-src https://www.openstreetmap.org; "
-    "object-src 'none'; "
-    "base-uri 'self'; "
-    "frame-ancestors 'none'"
-)
-
-
-def _sanitize_error(exc: Exception) -> str:
-    """Scrub API keys, auth tokens, query secrets, and local filesystem paths before returning errors."""
-    msg = str(exc) or "An unexpected verification error occurred."
-    msg = re.sub(r"AIza[0-9A-Za-z\-_]{15,}", "[REDACTED_KEY]", msg)
-    msg = re.sub(r"(?i)[?&]?(api[_-]?key|key|token|authorization)=([^&\s\"']+)", "", msg)
-    msg = re.sub(r"(?i)Bearer\s+\S+", "Bearer [REDACTED]", msg)
-    msg = re.sub(r"/(?:Users|home|app|var|tmp)/[^\s\"']+", "[internal-path]", msg)
-    return msg[:320]
-
-
-def _resolve_client_ip(request: Request) -> str:
-    """Resolve client IP without trusting attacker-spoofable leftmost X-Forwarded-For values."""
-    behind_trusted_proxy = bool(os.getenv("K_SERVICE") or os.getenv("TRUST_PROXY", "").lower() == "true")
-    if behind_trusted_proxy:
-        xff = request.headers.get("x-forwarded-for")
-        if xff:
-            parts = [p.strip() for p in xff.split(",") if p.strip()]
-            if parts:
-                # Google Cloud Run GFE appends the real peer IP on the right; leftmost is client-spoofable
-                return parts[-1]
-    return request.client.host if request.client else "unknown"
+_rate_limiter = SlidingWindowRateLimiter(max_clients=2000)
+_rate_buckets = _rate_limiter.minute_buckets
+_hourly_buckets = _rate_limiter.hourly_buckets
 
 
 @app.middleware("http")
@@ -184,7 +144,6 @@ async def security_and_limits_middleware(request: Request, call_next):
                 content={"detail": "Upload payload exceeds 15 MB safety limit."},
             )
     elif request.method in {"POST", "PUT", "PATCH"}:
-        # Guard against chunked Transfer-Encoding requests that omit Content-Length
         body = await request.body()
         if len(body) > MAX_REQUEST_BYTES:
             return JSONResponse(
@@ -192,49 +151,19 @@ async def security_and_limits_middleware(request: Request, call_next):
                 content={"detail": "Upload payload exceeds 15 MB safety limit."},
             )
 
-    # Block cross-origin browser API quota theft on POST/PUT/PATCH /api/*
     if request.method in {"POST", "PUT", "PATCH"} and request.url.path.startswith("/api/"):
-        origin = request.headers.get("origin")
-        if origin and _raw_origins != "*":
-            req_host = (request.headers.get("host") or "").lower()
-            parsed_origin = urllib.parse.urlparse(origin)
-            origin_host = (parsed_origin.netloc or "").lower()
-            allowed_exact = origin in _allowed_origins
-            same_host = bool(req_host and origin_host == req_host)
-            if not (same_host or allowed_exact):
-                return JSONResponse(
-                    status_code=403,
-                    content={"detail": "Cross-origin API requests are blocked."},
-                )
-
-    if any(request.url.path.startswith(p) for p in _RATE_LIMITED_PREFIXES):
-        client_ip = _resolve_client_ip(request)
-        now = time.time()
-        is_ai_route = any(request.url.path.startswith(p) for p in _AI_RATE_PREFIXES)
-        per_min_limit = RATE_LIMIT_MAX_REQ if is_ai_route else LIVE_CONTEXT_MAX_REQ
-
-        if len(_rate_buckets) > 2000:
-            _rate_buckets.clear()
-        hits = [t for t in _rate_buckets[client_ip] if now - t < RATE_LIMIT_WINDOW_S]
-        if len(hits) >= per_min_limit:
+        if not is_origin_allowed(request, _raw_origins, _allowed_origins):
             return JSONResponse(
-                status_code=429,
-                content={"detail": "Too many requests. Please wait a minute and try again."},
+                status_code=403,
+                content={"detail": "Cross-origin API requests are blocked."},
             )
-        if is_ai_route:
-            if len(_hourly_buckets) > 2000:
-                _hourly_buckets.clear()
-            hr_hits = [t for t in _hourly_buckets[client_ip] if now - t < 3600]
-            if len(hr_hits) >= RATE_LIMIT_HOURLY_MAX:
-                return JSONResponse(
-                    status_code=429,
-                    content={"detail": "Hourly verification limit reached for this IP. Please try again later."},
-                )
-            hr_hits.append(now)
-            _hourly_buckets[client_ip] = hr_hits
 
-        hits.append(now)
-        _rate_buckets[client_ip] = hits
+    if any(request.url.path.startswith(p) for p in RATE_LIMITED_PREFIXES):
+        client_ip = resolve_client_ip(request)
+        is_ai_route = any(request.url.path.startswith(p) for p in AI_RATE_PREFIXES)
+        limit_err = _rate_limiter.check_and_record(client_ip, is_ai_route=is_ai_route)
+        if limit_err:
+            return JSONResponse(status_code=429, content={"detail": limit_err})
 
     response = await call_next(request)
     response.headers["X-Content-Type-Options"] = "nosniff"
@@ -346,8 +275,8 @@ async def get_sample(sample_id: str):
 
 @app.post("/api/live-context")
 async def get_live_context(req: LiveContextRequest):
-    async with httpx.AsyncClient() as client:
-        env = await fetch_live_environment(client, city=req.city, lat=req.lat, lon=req.lon)
+    client = _get_http_client()
+    env = await fetch_live_environment(client, city=req.city, lat=req.lat, lon=req.lon)
     if not env.get("found"):
         raise HTTPException(status_code=404, detail=env.get("error", "Location lookup failed"))
     return env
@@ -480,7 +409,8 @@ async def analyze_stream(req: AnalyzeRequest):
             "Your note" if len(enabled_sources) == 1 else f"Your {len(enabled_sources)} sources"
         ]
 
-        async with httpx.AsyncClient() as client:
+        client = _get_http_client()
+        if True:
             # Step 3A: Medical External Verification (Parallel NIH RxNorm + Parallel OpenFDA)
             med_claims = [c for c in claims if c.category == "medication"]
             if med_claims:
@@ -693,12 +623,28 @@ async def analyze_stream(req: AnalyzeRequest):
                     ]
                     if part
                 ).strip()
-                headlines = await fetch_live_news_headlines(
+                # Run Live News RSS + USGS Seismic concurrently via asyncio.gather
+                all_txt = " ".join(f"{c.label} {c.value} {c.source_quote}" for c in claims).lower()
+                wants_seismic = bool(vplan.get("check_seismic")) or any(
+                    k in all_txt for k in ("quake", "earthquake", "tremor", "seismic")
+                )
+                has_coords = bool(live_env and live_env.get("lat") is not None and live_env.get("lon") is not None)
+
+                news_coro = fetch_live_news_headlines(
                     client,
                     news_query,
                     limit=3,
                     country_code=(live_env or {}).get("country_code"),
                 )
+                if has_coords and wants_seismic:
+                    headlines, quakes = await asyncio.gather(
+                        news_coro,
+                        check_live_earthquakes(client, float(live_env["lat"]), float(live_env["lon"])),
+                    )
+                else:
+                    headlines = await news_coro
+                    quakes = None
+
                 if headlines and live_env is not None:
                     live_env["news_headlines"] = headlines
                     checked_authorities.append(f"Live News ({len(headlines)} headlines)")
@@ -706,13 +652,7 @@ async def analyze_stream(req: AnalyzeRequest):
                     live_env = {"found": False, "news_headlines": headlines}
                     checked_authorities.append(f"Live News ({len(headlines)} headlines)")
 
-                # Live USGS Earthquake check if Gemini planned it OR any claim mentions tremor/quake
-                all_txt = " ".join(f"{c.label} {c.value} {c.source_quote}" for c in claims).lower()
-                wants_seismic = bool(vplan.get("check_seismic")) or any(
-                    k in all_txt for k in ("quake", "earthquake", "tremor", "seismic")
-                )
-                if live_env and live_env.get("lat") and wants_seismic:
-                    quakes = await check_live_earthquakes(client, float(live_env["lat"]), float(live_env["lon"]))
+                if quakes is not None and live_env is not None:
                     live_env["usgs_earthquakes"] = quakes
                     checked_authorities.append("USGS Seismic Sensors")
                     if not quakes:
@@ -1079,12 +1019,6 @@ async def translate_studio(req: TranslateRequest):
         )
     except Exception as exc:
         raise HTTPException(status_code=500, detail=_sanitize_error(exc))
-
-
-def _ics_safe(text: str, max_len: int = 200) -> str:
-    """Strip CR/LF and escape RFC-5545 delimiters to prevent calendar property injection."""
-    cleaned = (text or "").replace("\r", " ").replace("\n", " ").replace("\\", "\\\\").replace(";", "\\;")
-    return " ".join(cleaned.split())[:max_len]
 
 
 @app.post("/api/export/ics")

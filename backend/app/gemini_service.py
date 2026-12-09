@@ -4,6 +4,7 @@ import asyncio
 import base64
 import binascii
 import json
+import logging
 import os
 import re
 from typing import Any, Optional
@@ -12,6 +13,16 @@ from google import genai
 from google.genai import types
 
 from .models import ActionItem, AnalysisResult, SourceItem, SummaryBullet
+
+logger = logging.getLogger("lifebridge.gemini")
+
+_cached_default_client: tuple[str, genai.Client] | None = None
+_RE_WHITESPACE = re.compile(r"\s+")
+_RE_CODE_FENCE_START = re.compile(r"^```(?:json)?\s*")
+_RE_CODE_FENCE_END = re.compile(r"\s*```$")
+_RE_TRAILING_COMMA = re.compile(r",\s*([}\]])")
+_RE_UNQUOTED_KEY = re.compile(r'([{\[,]\s*)([A-Za-z_][A-Za-z0-9_]*)(\s*:)')
+_RE_VALID_LANGUAGE = re.compile(r"[A-Za-z][A-Za-z\s\-]{1,31}")
 
 
 EXTRACTION_SYSTEM_PROMPT = """You are the Source-Grounded Extraction Engine inside LifeBridge, a life-safety verification studio.
@@ -134,20 +145,24 @@ Return ONLY valid JSON matching this exact schema:
 
 
 def _get_client(api_key_override: Optional[str] = None) -> genai.Client:
+    global _cached_default_client
     key = (api_key_override or os.getenv("GEMINI_API_KEY") or "").strip()
     if not key or key == "your_gemini_api_key_here":
         raise ValueError(
             "GEMINI_API_KEY is not configured. Add it to .env (or click Add API key in the top bar)."
         )
-    return genai.Client(
-        api_key=key,
-        http_options=types.HttpOptions(timeout=30_000),
-    )
+    # Reuse a cached client singleton for the server API key to avoid per-request client/pool recreation
+    if not api_key_override:
+        if _cached_default_client is not None and _cached_default_client[0] == key:
+            return _cached_default_client[1]
+        client = genai.Client(api_key=key, http_options=types.HttpOptions(timeout=30_000))
+        _cached_default_client = (key, client)
+        return client
+    return genai.Client(api_key=key, http_options=types.HttpOptions(timeout=30_000))
 
 
 def _get_models() -> list[str]:
     primary = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"
-    # Keep only fast, responsive models on this key (3.1-flash-lite & 3.8-flash were burning 30s each on 504)
     fallbacks = [primary, "gemini-3.5-flash"]
     seen: list[str] = []
     for m in fallbacks:
@@ -159,48 +174,6 @@ def _get_models() -> list[str]:
 _GEMINI_SEMAPHORE = asyncio.Semaphore(6)
 
 
-async def _generate_with_fallback(
-    client: genai.Client,
-    contents: Any,
-    config: types.GenerateContentConfig,
-):
-    try:
-        await asyncio.wait_for(_GEMINI_SEMAPHORE.acquire(), timeout=10.0)
-    except asyncio.TimeoutError as exc:
-        raise RuntimeError("Server is busy handling verification requests. Please retry in a few seconds.") from exc
-
-    try:
-        last_exc: Exception | None = None
-        for model_name in _get_models():
-            try:
-                print(f"[LifeBridge] Calling Gemini model: {model_name}", flush=True)
-                res = await asyncio.wait_for(
-                    asyncio.to_thread(
-                        client.models.generate_content,
-                        model=model_name,
-                        contents=contents,
-                        config=config,
-                    ),
-                    timeout=32.0,
-                )
-                print(f"[LifeBridge] Model {model_name} succeeded.", flush=True)
-                return res
-            except Exception as exc:
-                last_exc = exc
-                msg = str(exc)
-                print(f"[LifeBridge] Model {model_name} failed: {msg[:180]}", flush=True)
-                retryable = any(
-                    code in msg.lower()
-                    for code in ("503", "504", "500", "unavailable", "deadline_exceeded", "internal", "429", "404", "not_found", "timed out", "timeout")
-                ) or isinstance(exc, asyncio.TimeoutError)
-                if retryable:
-                    continue
-                raise
-        raise last_exc or RuntimeError("Gemini is temporarily busy (503/timeout). Please try again in a few seconds.")
-    finally:
-        _GEMINI_SEMAPHORE.release()
-
-
 MAX_FILE_BYTES = 8 * 1024 * 1024  # 8 MB per decoded binary attachment
 MAX_B64_CHARS = int(MAX_FILE_BYTES * 4 / 3) + 256  # Pre-decode base64 memory-bomb guard
 
@@ -208,7 +181,7 @@ MAX_B64_CHARS = int(MAX_FILE_BYTES * 4 / 3) + 256  # Pre-decode base64 memory-bo
 def _strip_data_url(b64: str) -> bytes:
     if "," in b64 and b64.startswith("data:"):
         b64 = b64.split(",", 1)[1]
-    cleaned = re.sub(r"\s+", "", b64)
+    cleaned = _RE_WHITESPACE.sub("", b64)
     if len(cleaned) > MAX_B64_CHARS:
         raise ValueError("Attached file exceeds the 8 MB per-file safety limit.")
     try:
@@ -293,21 +266,18 @@ def _build_source_parts(sources: list[SourceItem]) -> list[Any]:
 def _parse_json_response(text: str) -> dict[str, Any]:
     cleaned = (text or "").strip()
     if cleaned.startswith("```"):
-        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
-        cleaned = re.sub(r"\s*```$", "", cleaned)
-    # Extract outermost JSON object if extra text surrounded it
+        cleaned = _RE_CODE_FENCE_START.sub("", cleaned)
+        cleaned = _RE_CODE_FENCE_END.sub("", cleaned)
     start = cleaned.find("{")
     end = cleaned.rfind("}")
     if start != -1 and end != -1 and end > start:
         cleaned = cleaned[start : end + 1]
-    # Repair trailing commas before } or ]
-    cleaned = re.sub(r",\s*([}\]])", r"\1", cleaned)
+    cleaned = _RE_TRAILING_COMMA.sub(r"\1", cleaned)
     try:
         return json.loads(cleaned, strict=False)
     except json.JSONDecodeError:
-        # Second-pass repair: quote unquoted object property keys & re-strip trailing commas
-        repaired = re.sub(r'([{\[,]\s*)([A-Za-z_][A-Za-z0-9_]*)(\s*:)', r'\1"\2"\3', cleaned)
-        repaired = re.sub(r",\s*([}\]])", r"\1", repaired)
+        repaired = _RE_UNQUOTED_KEY.sub(r'\1"\2"\3', cleaned)
+        repaired = _RE_TRAILING_COMMA.sub(r"\1", repaired)
         return json.loads(repaired, strict=False)
 
 
@@ -326,13 +296,12 @@ async def _generate_json_with_fallback(
     try:
         last_exc: Exception | None = None
         models = _get_models()
-        # 2 passes with short backoff so brief Google 503 demand spikes recover automatically
         for attempt_round in range(2):
             if attempt_round > 0:
                 await asyncio.sleep(2.5)
             for model_name in models:
                 try:
-                    print(f"[LifeBridge] Calling Gemini model: {model_name} (round {attempt_round + 1})", flush=True)
+                    logger.info("Calling Gemini model=%s round=%d", model_name, attempt_round + 1)
                     res = await asyncio.wait_for(
                         asyncio.to_thread(
                             client.models.generate_content,
@@ -343,16 +312,16 @@ async def _generate_json_with_fallback(
                         timeout=32.0,
                     )
                     parsed = _parse_json_response(res.text or empty_fallback)
-                    print(f"[LifeBridge] Model {model_name} succeeded.", flush=True)
+                    logger.info("Gemini model=%s succeeded", model_name)
                     return parsed
                 except json.JSONDecodeError as exc:
                     last_exc = exc
-                    print(f"[LifeBridge] Model {model_name} returned malformed JSON ({exc}); failing over...", flush=True)
+                    logger.warning("Model=%s returned malformed JSON (%s); failing over", model_name, exc)
                     continue
                 except Exception as exc:
                     last_exc = exc
                     msg = str(exc)
-                    print(f"[LifeBridge] Model {model_name} failed: {msg[:180]}", flush=True)
+                    logger.warning("Model=%s failed: %s", model_name, msg[:180])
                     retryable = any(
                         code in msg.lower()
                         for code in ("503", "504", "500", "unavailable", "deadline_exceeded", "internal", "429", "404", "not_found", "timed out", "timeout")

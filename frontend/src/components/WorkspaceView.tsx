@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react'
+import React, { useCallback, useEffect, useMemo, useState } from 'react'
 import {
   Calendar,
   Check,
@@ -14,6 +14,8 @@ import {
   X,
 } from 'lucide-react'
 import type { AgentStep, AnalysisResult, ExtractedClaim, HighlightFocus, SourceItem } from '../types'
+import { formatSourceLabel, redactText, safeHttpUrl } from '../utils/safety'
+import { ReferenceDrawer } from './ReferenceDrawer'
 
 export type BottomDrawer = 'medicines' | 'labs' | 'alerts' | 'doctor' | null
 
@@ -43,27 +45,6 @@ interface WorkspaceViewProps {
     cited_source_ids: string[]
     cited_claim_ids: string[]
   }>
-}
-
-function redactText(text: string, enabled: boolean): string {
-  if (!enabled) return text
-  return text
-    .replace(/(?:\+\d{1,3}[\s-]?)?(?:\(\d{2,4}\)[\s-]?|\b\d{3,5}[\s-]?)\d{3,5}[\s-]?\d{3,5}\b/g, '[redacted phone]')
-    .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, '[redacted email]')
-    .replace(/\b([A-Z]\.\s*[A-Z][a-z]+)\b/g, '[redacted name]')
-}
-
-function safeHttpUrl(url?: string | null): string | undefined {
-  if (!url) return undefined
-  try {
-    const parsed = new URL(url)
-    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
-      return parsed.toString()
-    }
-  } catch {
-    return undefined
-  }
-  return undefined
 }
 
 export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
@@ -110,82 +91,85 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
     }
   }, [analysis])
 
-  const meds = analysis?.claims.filter((c) => c.category === 'medication') || []
-  const labs = analysis?.claims.filter((c) => c.category === 'lab_result') || []
-  const claimsById = new Map((analysis?.claims || []).map((c) => [c.id, c]))
-  const sourceLabel = (sid: string) => {
-    const s = sources.find((x) => x.id === sid)
-    if (!s) return 'your note'
-    const isAutoFile = /^(screenshot|img[_-]|pxl[_-]|whatsapp image|photo|image\b|scan)/i.test(s.title.trim())
-    if (sources.length === 1) {
-      if (s.kind === 'image') return isAutoFile ? 'your photo' : s.title.replace(/\.(png|jpg|jpeg|webp|gif)$/i, '').replace(/_/g, ' ')
-      if (s.kind === 'audio') return 'your voice note'
-      if (s.mime_type === 'application/pdf') return 'your PDF'
-      if (s.kind === 'text') return 'your note'
-    }
-    if (isAutoFile && s.kind === 'image') return `photo (${s.id})`
-    return s.title.replace(/\.(png|jpg|jpeg|webp|gif|pdf|txt|webm|mp3)$/i, '').replace(/_/g, ' ')
-  }
+  const meds = useMemo(
+    () => analysis?.claims.filter((c) => c.category === 'medication') || [],
+    [analysis]
+  )
+  const labs = useMemo(
+    () => analysis?.claims.filter((c) => c.category === 'lab_result') || [],
+    [analysis]
+  )
+  const claimsById = useMemo(
+    () => new Map((analysis?.claims || []).map((c) => [c.id, c])),
+    [analysis]
+  )
+  const sourceLabel = useCallback((sid: string) => formatSourceLabel(sources, sid), [sources])
 
-  const pendingClaims =
-    analysis?.claims.filter((c) => c.verification_status === 'needs_confirmation') || []
+  const pendingClaims = useMemo(
+    () => analysis?.claims.filter((c) => c.verification_status === 'needs_confirmation') || [],
+    [analysis]
+  )
 
-  // Collect deduplicated official proofs (NIH RxNorm, OpenFDA, Open-Meteo, Clinical Rules) for any checklist item
-  const getProofsForAction = (claimIds: string[]) => {
-    const out: { authority: string; title: string; snippet: string; url?: string | null; code?: string | null }[] = []
-    const seen = new Set<string>()
-    for (const cid of claimIds) {
-      const c = claimsById.get(cid)
-      if (!c) continue
-      for (const p of c.external_proofs) {
-        const key = `${p.authority}:${p.url || p.title}`
-        if (!seen.has(key)) {
-          seen.add(key)
-          out.push(p)
+  const getProofsForAction = useCallback(
+    (claimIds: string[]) => {
+      const out: { authority: string; title: string; snippet: string; url?: string | null; code?: string | null }[] = []
+      const seen = new Set<string>()
+      for (const cid of claimIds) {
+        const c = claimsById.get(cid)
+        if (!c) continue
+        for (const p of c.external_proofs) {
+          const key = `${p.authority}:${p.url || p.title}`
+          if (!seen.has(key)) {
+            seen.add(key)
+            out.push(p)
+          }
         }
       }
-    }
-    if (analysis) {
-      for (const al of analysis.alerts) {
-        if (al.claim_ids.some((id) => claimIds.includes(id))) {
-          for (const p of al.proofs) {
-            const key = `${p.authority}:${p.url || p.title}`
-            if (!seen.has(key)) {
-              seen.add(key)
-              out.push(p)
+      if (analysis) {
+        for (const al of analysis.alerts) {
+          if (al.claim_ids.some((id) => claimIds.includes(id))) {
+            for (const p of al.proofs) {
+              const key = `${p.authority}:${p.url || p.title}`
+              if (!seen.has(key)) {
+                seen.add(key)
+                out.push(p)
+              }
             }
           }
         }
       }
-    }
-    return out
-  }
+      return out
+    },
+    [analysis, claimsById]
+  )
 
-  // Hero proof chips: strictly use Gemini's key_evidence_claim_ids that prove the headline!
-  const heroEvidenceClaims: ExtractedClaim[] = (() => {
+  const heroEvidenceClaims: ExtractedClaim[] = useMemo(() => {
     if (!analysis) return []
-    const byId = new Map(analysis.claims.map((c) => [c.id, c]))
     const picked = (analysis.key_evidence_claim_ids || [])
-      .map((id) => byId.get(id))
+      .map((id) => claimsById.get(id))
       .filter((c): c is ExtractedClaim => !!c)
     if (picked.length > 0) return picked.slice(0, 3)
     return analysis.claims
       .filter((c) => c.verification_status === 'conflict' || c.category === 'symptom')
       .slice(0, 3)
-  })()
+  }, [analysis, claimsById])
 
-  // One unified, deduped action list sorted by urgency: immediate -> do_not_do -> next
-  const orderedActions = analysis
-    ? [
-        ...analysis.checklist.filter((c) => c.priority === 'immediate'),
-        ...analysis.checklist.filter((c) => c.priority === 'do_not_do'),
-        ...analysis.checklist.filter((c) => c.priority === 'next'),
-      ]
-    : []
+  const orderedActions = useMemo(
+    () =>
+      analysis
+        ? [
+            ...analysis.checklist.filter((c) => c.priority === 'immediate'),
+            ...analysis.checklist.filter((c) => c.priority === 'do_not_do'),
+            ...analysis.checklist.filter((c) => c.priority === 'next'),
+          ]
+        : [],
+    [analysis]
+  )
 
-  const totalSec = (
-    agentSteps.reduce((acc, s) => acc + (s.duration_ms || 0), 0) / 1000
-  ).toFixed(1)
+  const totalSec = useMemo(
+    () => (agentSteps.reduce((acc, s) => acc + (s.duration_ms || 0), 0) / 1000).toFixed(1),
+    [agentSteps]
+  )
 
   const buildShareText = () => {
     if (!analysis) return ''
@@ -1088,140 +1072,18 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
 
           {/* Expandable Reference Drawer */}
           {openDrawer && (
-            <div className="bg-surface border border-line rounded-xl p-5 space-y-3">
-              <div className="flex items-center justify-between">
-                <h3 className="font-serif text-base font-bold text-ink">
-                  {openDrawer === 'medicines'
-                    ? `Verified medicines (${meds.length})`
-                    : openDrawer === 'labs'
-                    ? `Checked lab values (${labs.length})`
-                    : openDrawer === 'alerts'
-                    ? `All verified alerts (${analysis.alerts.length})`
-                    : analysis.form_title}
-                </h3>
-                <button
-                  onClick={() => onSetOpenDrawer(null)}
-                  className="text-muted hover:text-ink"
-                  aria-label="Close panel"
-                >
-                  <X className="w-4 h-4" />
-                </button>
-              </div>
-
-              {openDrawer === 'medicines' && (
-                <div className="divide-y divide-line text-xs">
-                  {meds.map((m) => (
-                    <div key={m.id} className="py-2.5 space-y-1">
-                      <div className="flex items-baseline justify-between gap-2">
-                        <span className="font-semibold text-ink">
-                          {m.label}
-                          {m.normalized_name &&
-                            m.normalized_name.toLowerCase() !== m.label.toLowerCase() && (
-                              <span className="font-normal text-muted"> ({m.normalized_name})</span>
-                            )}
-                          <span className="font-normal text-muted"> · {m.value}</span>
-                        </span>
-                        <button
-                          onClick={() =>
-                            onJumpToSource({
-                              sourceId: m.source_id,
-                              quote: m.source_quote,
-                              bbox: m.bbox,
-                              claimLabel: m.label,
-                            })
-                          }
-                          className="text-accent hover:underline shrink-0"
-                        >
-                          {m.source_id}
-                        </button>
-                      </div>
-                      {m.external_proofs.map((p, idx) => (
-                        <p key={idx} className="text-muted">
-                          <span className="font-medium text-ink">{p.authority}:</span> {p.snippet}{' '}
-                          {safeHttpUrl(p.url) && (
-                            <a href={safeHttpUrl(p.url)} target="_blank" rel="noopener noreferrer" className="text-accent hover:underline">
-                              Open ↗
-                            </a>
-                          )}
-                        </p>
-                      ))}
-                    </div>
-                  ))}
-                </div>
-              )}
-
-              {openDrawer === 'labs' && (
-                <div className="divide-y divide-line text-xs">
-                  {labs.map((l) => (
-                    <div key={l.id} className="py-2.5 space-y-1">
-                      <div className="flex items-baseline justify-between">
-                        <span className="font-semibold text-ink">
-                          {l.label}: {l.value}
-                        </span>
-                        <span className={l.verification_status === 'conflict' ? 'text-[#B42318] font-medium' : 'text-accent'}>
-                          {l.verification_status}
-                        </span>
-                      </div>
-                      {l.external_proofs[0] && <p className="text-muted">{l.external_proofs[0].snippet}</p>}
-                    </div>
-                  ))}
-                </div>
-              )}
-
-              {openDrawer === 'alerts' && (
-                <div className="divide-y divide-line text-xs">
-                  {analysis.alerts.map((al) => (
-                    <div key={al.id} className="py-2.5 space-y-1">
-                      <p className={`font-semibold ${al.severity === 'critical' ? 'text-[#B42318]' : 'text-[#8A5300]'}`}>
-                        {al.title}
-                      </p>
-                      <p className="text-muted leading-relaxed">{redactText(al.explanation, redactPII)}</p>
-                      {safeHttpUrl(al.proofs[0]?.url) && (
-                        <a
-                          href={safeHttpUrl(al.proofs[0]?.url)}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="inline-flex items-center gap-1 text-accent hover:underline"
-                        >
-                          {al.proofs[0].authority} <ExternalLink className="w-2.5 h-2.5" />
-                        </a>
-                      )}
-                    </div>
-                  ))}
-                </div>
-              )}
-
-              {openDrawer === 'doctor' && (
-                <div className="space-y-4">
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    {analysis.form_fields.map((f) => (
-                      <div key={f.key} className="space-y-1">
-                        <label className="text-[11px] font-medium text-muted">{f.label}</label>
-                        <input
-                          value={redactText(editedForm[f.key] ?? f.value, redactPII)}
-                          onChange={(e) => setEditedForm((p) => ({ ...p, [f.key]: e.target.value }))}
-                          className="w-full rounded-lg border border-line px-2.5 py-1.5 text-xs text-ink focus:outline-none focus:border-ink"
-                        />
-                      </div>
-                    ))}
-                  </div>
-                  <div className="flex gap-2">
-                    <button
-                      onClick={() => window.print()}
-                      className="px-3 py-1.5 rounded-lg bg-[#1A1917] text-white text-xs font-medium"
-                    >
-                      Print PDF
-                    </button>
-                    <button
-                      onClick={handleDownloadJSON}
-                      className="px-3 py-1.5 rounded-lg border border-line text-xs font-medium text-ink hover:bg-subtle"
-                    >
-                      Download JSON
-                    </button>
-                  </div>
-                </div>
-              )}
-            </div>
+            <ReferenceDrawer
+              openDrawer={openDrawer}
+              analysis={analysis}
+              meds={meds}
+              labs={labs}
+              redactPII={redactPII}
+              editedForm={editedForm}
+              onEditFormField={(key, val) => setEditedForm((p) => ({ ...p, [key]: val }))}
+              onClose={() => onSetOpenDrawer(null)}
+              onJumpToSource={onJumpToSource}
+              onDownloadJSON={handleDownloadJSON}
+            />
           )}
 
           {/* 6. GROUNDED Q&A BAR */}

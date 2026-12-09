@@ -70,22 +70,28 @@ Every defense is verified by automated tests in [test_security_fortification.py]
 ```text
 ├── backend/
 │   ├── app/
-│   │   ├── main.py             # FastAPI app, SSE verification orchestrator, security middleware, HMAC signing, .ics/FHIR exports
-│   │   ├── gemini_service.py   # google-genai multimodal extraction, failover, magic-byte validation, Q&A & localization
-│   │   ├── verifiers.py        # Live NIH RxNorm, PubChem, OpenFDA, Open-Meteo, OSM bounded search, USGS, 48h News, deterministic rules
+│   │   ├── main.py             # FastAPI app, lifespan pooled AsyncClient, SSE orchestrator, .ics/FHIR exports
+│   │   ├── security.py         # HMAC-SHA256 signing, BoundedTTLCache (O(1) LRU), deque rate limiter, error scrubbing, CSP
+│   │   ├── gemini_service.py   # Cached google-genai singleton, multimodal extraction, 503/JSON failover, magic-byte validation
+│   │   ├── drug_verifier.py    # TTL-cached NIH RxNorm, Global PubChem, and OpenFDA Drug Label verifiers
+│   │   ├── clinical_rules.py   # Pre-compiled 9-lab thresholds, universal lab fallback, dynamic OpenFDA class-level DDI & allergy rules
+│   │   ├── crisis_verifier.py  # TTL-cached OSM bounded search, Open-Meteo telemetry, 48h local News RSS, USGS seismic, SOS dedup
+│   │   ├── verifiers.py        # Public verification facade re-exporting drug, clinical, and crisis modules
 │   │   ├── models.py           # Strict Pydantic v2 schemas, URL protocol validators, field & list bounds
 │   │   └── samples.py          # 4 built-in evaluation cases (incl. real blurred handwritten hospital OPD slip)
 │   ├── samples/                # Privacy-blurred real handwritten OPD slip image
 │   └── tests/
-│       ├── test_verifiers.py               # 6 clinical, crisis, combo-salt, header & .ics verification tests
+│       ├── test_verifiers.py               # 9 clinical, dynamic OpenFDA & crisis verification tests
 │       └── test_security_fortification.py  # 18 adversarial security tests (HMAC, XFF, XXE, MIME polyglot, prompt injection, CORS)
 ├── frontend/
 │   └── src/
-│       ├── App.tsx             # App shell, SSE state, Hindi toggle, Web Speech read-aloud, PII redaction, large text
+│       ├── App.tsx             # App shell, SSE state, 8-language selector, Web Speech read-aloud, PII redaction, large text
 │       ├── components/
 │       │   ├── IntakeView.tsx      # Multimodal composer (text, photo/PDF drag-drop, mic voice recording, live weather)
-│       │   ├── WorkspaceView.tsx   # Verdict hero, proof popovers, Human Gate, checklist, interactive OSM map, helplines, Q&A
-│       │   └── SourceRail.tsx      # Sticky source viewer with inline quote highlights & image bounding boxes
+│       │   ├── WorkspaceView.tsx   # Memoized verdict hero, proof popovers, Human Gate, checklist, interactive OSM map, Q&A
+│       │   ├── ReferenceDrawer.tsx # React.memo deep-dive drawer (medicines, labs, alerts, editable handoff form)
+│       │   └── SourceRail.tsx      # Sticky source viewer with inline quote highlights & padded image bounding boxes
+│       ├── utils/safety.ts     # Shared PII redaction, strict http(s) URL sanitizer, and human source labels
 │       └── api.ts / types.ts   # Typed SSE client & schemas
 ├── DESIGN.md                   # Editorial design system & accessibility specification
 ├── Dockerfile                  # Multi-stage non-root Cloud Run container
